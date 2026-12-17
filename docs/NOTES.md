@@ -1,0 +1,118 @@
+# MRT3 model notes
+
+Read from the upstream code (`magenta/magenta-realtime` main, December 2026: `magenta_rt/mlx/`,
+`magenta_rt/config.py`, `sequence_layers` 0.3) and from the `mrt3-3.0.0` release files. Where this
+port makes a choice of its own, it says so.
+
+## Release files
+
+- `checkpoints/mrt3_base.safetensors`: 9.5 GB, float32, 510 tensors, 2.368 G parameters.
+  Depthformer 2.307 G. SpectroStream: encoder 9.3 M, decoder 35.7 M, RVQ codebooks 16.8 M
+  (64 x 1024 x 256).
+- `mrt3_base_state.safetensors` (MLX export) metadata: `signature_num_negative_inputs=0`,
+  `signature_num_float_scales=3`, `signature_has_dad_alpha=true`, `signature_logit_guidance=true`,
+  `supports_batch1=true`. Guidance therefore works through input tokens, in batch 1, with no
+  negative passes. The batch-2 logit guidance exists only for live use, to blend toward a second
+  input.
+
+## Frame inputs (24 channels, one 40 ms frame)
+
+| Channels | Content | Token |
+|---|---|---|
+| 0-11 | MusicCoCa style RVQ (12 levels, the official default keeps 6) | code + 7; -1 (masked) -> 6 |
+| 12-19 | input SpectroStream RVQ, 8 levels | code + 7 |
+| 20 | role: 0 bass, 1 drums, 2 other, 3 bass+drums, 4 bass+other, 5 drums+other, 6 all | role + 7 |
+| 21 | guidance musiccoca: step 0.2 from -1, 26 bins | bin + 6 |
+| 22 | guidance audio: step 0.1 from 0, 21 bins | bin + 6 |
+| 23 | guidance role: step 0.2 from -1, 26 bins | bin + 6 |
+
+Recommended settings: temperature 1.0, top-k 30, guidance musiccoca 1.4, audio 0.6, role 3.6.
+
+## Encoder
+
+- Style branch: table `[12 x 1031, 768]`; level i is indexed at `token + 1031 i`. The 12
+  vectors are **summed**, then go through a 768 -> 3072 dense layer with no bias.
+- Regular branch: table `[8448, 3072]`. Per-channel sizes are `[1031]*8 + [14, 32, 27, 32]`, with
+  offsets taken as cumulative sums from 0. The 12 vectors are **averaged** (in float32).
+- The two branches are averaged. Then come 10 transformer layers and `encoder_ln` (LayerNorm with
+  bias, eps 1e-6). No sqrt(d) scaling here.
+
+## Transformer layers (encoder, temporal decoder, depth decoder)
+
+- primer_hybrid: `x + post_norm(sublayer(pre_norm(x)))` around self-attention, cross-attention
+  and FFN. RMSNorm with eps 1e-6 and the scale as stored.
+- FFN: dense with bias, then gelu (tanh form), then dense with bias. 3072 -> 8192, or 1024 -> 4096
+  in the depth decoder.
+- Attention: heads of 128 dims; no bias; queries scaled by 1/sqrt(128).
+- RoPE on queries and keys of every attention: half split, wavelength 1e4. The position counts
+  frames, or RVQ levels in the depth decoder. Keys are cached already rotated.
+- Sink scalars in the encoder and temporal attentions: one logit per head is prepended, with a zero
+  value vector. Softmax runs in float32 and masked slots get -1e9.
+- Window: the current key plus 50 past keys. This applies to the encoder self-attention and to the
+  temporal self- and cross-attention. The cross-attention keys are the encoder outputs of the same
+  frames.
+- Distance-aware dropout stays on at inference, in the temporal self-attention only (rate 0.999,
+  alpha 0.9). After the softmax, column j is multiplied by `1 - max(0, 0.999 - 0.9**d_j)`, with no
+  renormalisation. The newest key has d = 0, the oldest d = 50, the sink d = 51. The decoder
+  barely sees its own past, so it follows the input audio.
+
+## Decoder step (one frame)
+
+1. Temporal input: the previous frame's 12 output tokens through `decoder_embedding`
+   `[12294, 3072]`, times sqrt(3072), averaged over levels. SOS id is 0.
+2. 10 temporal layers. Output `h`, 3072 dims.
+3. Depth decoder, for level i = 0..11: input `h` (level 0) or the embedding of the token just
+   sampled (sqrt-scaled, single token), then the 3072 -> 1024 adapter, 6 layers (8 heads, causal
+   over the levels of this frame only), `final_ln` (LayerNorm with bias) and `to_logits`
+   `[1024, 12294]` with bias. Logits get a soft cap, `30 tanh(x / 30)`.
+4. Level i samples only in `[6 + 1024 i, 6 + 1024 (i + 1))`: logits / temperature, top-k, then
+   Gumbel-max. Codec code = `(token - 6) % 1024`.
+
+## SpectroStream (48 kHz stereo, 25 Hz)
+
+- STFT: 960-sample periodic Hann window, hop 480, no normalisation. 'reverse_causal' framing:
+  frame i covers samples `[480 i, 480 i + 960)`, so each code frame looks 10 ms ahead. The
+  Nyquist bin is dropped. Channels are (L re, L im, R re, R im). That gives 4 STFT frames per
+  code frame.
+- Encoder: base 7x7 conv (32 channels). Blocks with strides (1,2) (1,2) (1,3) (1,2) (1,2) (2,2)
+  run on the two stereo channel groups with shared weights. The groups are then concatenated
+  (512 channels), followed by block (2,1), a bottleneck and the output 1x1 convs:
+  `last(x) + b2(elu(b1(elu(x))))` over the 5 x 256 flattened features. Residual unit:
+  `elu, conv 3x3, elu, strided conv` plus an avg-pool / 1x1 shortcut. Time padding is
+  'semicausal' (`max(k - s, 0)` frames on the left).
+- RVQ: greedy nearest codebook vector per level on the residual. The model uses 8 levels in and
+  12 out.
+- Decoder: 1 frame of lookahead. Decoding T frames gives T - 1 frames of audio, with output frame i
+  aligned to code frame i.
+- `delay_layer_output=False` delays only change step mode, so whole-file ("layer") processing
+  skips them.
+- The official runtime scales decoder output by 0.5 before converting to int16. `accompany.py`
+  applies the same gain.
+
+## This port
+
+- Weights for matrices and embedding tables are stored in fp16 (about 4.7 GB for the depthformer).
+  Activations are cast to fp16 for each matmul, while norms, softmax, logits and the residual stream
+  stay in fp32. The reference computes in bf16, which Pascal does not support.
+- The codec runs in fp32, on whole files cut into 256-frame chunks with 32 frames of causal
+  context.
+- The 1070 measurement for a 3072 x 8192 matrix-vector product (torch 2.14.1+cu126, with the
+  desktop and another job on the card): fp32 828 us (122 GB/s); fp16 weights and input 539 us
+  (93 GB/s); fp16 weights cast to fp32 at each call 3403 us. Do not cast weights per call.
+- Estimate before measuring: about 3 G weight reads per frame (encoder 0.9 G, temporal 1.3 G, depth
+  12 x 72 M), or ~6 GB in fp16, so ~65 ms per 40 ms frame (1.6x slower than real time).
+
+## Why not the MLX build on this machine
+
+- `mlx-cuda-12` 0.32.1 fails on sm_61 with "no kernel image is available". MLX documents SM >= 7.5.
+- MLX on the CPU works without AVX2, but the measured matmul speed (about 3 GFLOP/s) puts one frame at
+  about 2.5 s, 60x slower than real time.
+- jaxlib wheels need AVX2. `tools/make_reference.py` stubs `jax`, which sequence_layers only
+  reaches through a type annotation.
+
+## Fine-tuning
+
+Not released for MRT3 as of December 2026. The README says "Future updates will support
+supervised fine-tuning", and upstream PR #95 ("Fine-tuning with NNX and MLX pure") is still open.
+Until then, an audio clip can steer the style through MusicCoCa: 10 s clips are embedded,
+averaged, normalised and quantized to 12 tokens, and the model keeps the first 6.

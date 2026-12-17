@@ -1,0 +1,19 @@
+# Weights and resources come from Hugging Face (tools/download.py); never commit them.
+*.safetensors
+*.tflite
+*.mlxfn
+spm.model
+checkpoints/
+resources/
+# Outputs and test data (reference files contain audio)
+out/
+tests/data/
+*.wav
+*.npz
+*.npy
+# Python
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.env

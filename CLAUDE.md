@@ -1,0 +1,44 @@
+# CLAUDE.md
+
+PyTorch inference port of Magenta RealTime 3 (Google's audio-to-audio accompaniment model) for
+NVIDIA GPUs that MLX doesn't support, aimed at a GTX 1070 (Pascal, 8 GB). Python 3.12 and uv;
+torch 2.14.1+cu126. The repo is public: code only, never weights, resources or audio.
+
+- Model details and measurements: `docs/NOTES.md`. What lives where: `CODEBASE.md`.
+- Upstream reference code: `magenta/magenta-realtime` (`magenta_rt/mlx/` is the ground truth for
+  semantics). When the port and upstream disagree, upstream wins unless a note says otherwise.
+
+## Commands
+
+```bash
+uv sync --extra dev                    # on a metered link: UV_OFFLINE=1 uv sync --offline --extra dev
+uv run pytest -q                       # unit tests; parity tests skip without checkpoint, GPU and reference
+MRT3_HOME=<dir> uv run python tools/download.py          # checkpoint + MusicCoCa, 10.5 GB
+MRT3_HOME=<dir> uv run mrt3-accompany in.wav --role drums --seconds 20
+```
+
+Parity reference (Google's MLX code on the CPU, a separate venv with `magenta-rt` and `mlx`):
+`MAGENTA_HOME=<dir above magenta-rt-v3> <mlx-venv>/bin/python tools/make_reference.py in.wav tests/data/reference.npz`.
+
+## Working rules
+
+- Facts vs hypotheses: a number in the docs says where it was measured (machine, torch version,
+  what else was on the GPU). Unmeasured figures are labelled as estimates.
+- If a doc and the files disagree, the files win and the doc is fixed in the same commit.
+- Keep the GPU budget: ~6.5 GB free on the 1070 with a desktop. Load one model at a time; check
+  `nvidia-smi` for other jobs before benchmarking and report them with the numbers.
+- Attribution: code adapted from upstream keeps a note in its docstring (Apache-2.0). Weights are
+  CC BY 4.0 from Hugging Face and are never committed (`.gitignore` covers `*.safetensors`,
+  `*.tflite`, `*.wav`, `*.npz`).
+
+## Gotchas
+
+- `uv lock` online needs only index metadata; `uv sync --offline` then fails instead of
+  re-downloading torch if a wheel is missing from the cache. `constraint-dependencies` in
+  `pyproject.toml` pins every package to the cached versions.
+- jaxlib needs AVX2 (the Xeon E5-1620 v2 has none): `tools/make_reference.py` stubs `jax`.
+- fp16 matmuls on Pascal are fast only if both operands are fp16; casting fp16 weights to fp32 per
+  call is 6x slower (`docs/NOTES.md`).
+
+Last validated against the real files: 2026-12-17 (unit tests pass; parity tests not yet run,
+the checkpoint was still downloading).
