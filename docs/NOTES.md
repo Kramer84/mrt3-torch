@@ -91,16 +91,43 @@ Recommended settings: temperature 1.0, top-k 30, guidance musiccoca 1.4, audio 0
 
 ## This port
 
-- Weights for matrices and embedding tables are stored in fp16 (about 4.7 GB for the depthformer).
-  Activations are cast to fp16 for each matmul, while norms, softmax, logits and the residual stream
-  stay in fp32. The reference computes in bf16, which Pascal does not support.
+- Weights for matrices and embedding tables are stored in fp16 (about 4.3 GiB on the GPU for the
+  depthformer). Activations are cast to fp16 for each matmul, while norms, softmax, logits and the
+  residual stream stay in fp32. The reference computes in bf16, which Pascal does not support.
 - The codec runs in fp32, on whole files cut into 256-frame chunks with 32 frames of causal
   context.
-- The 1070 measurement for a 3072 x 8192 matrix-vector product (torch 2.14.1+cu126, with the
-  desktop and another job on the card): fp32 828 us (122 GB/s); fp16 weights and input 539 us
-  (93 GB/s); fp16 weights cast to fp32 at each call 3403 us. Do not cast weights per call.
-- Estimate before measuring: about 3 G weight reads per frame (encoder 0.9 G, temporal 1.3 G, depth
-  12 x 72 M), or ~6 GB in fp16, so ~65 ms per 40 ms frame (1.6x slower than real time).
+
+### Parity with the MLX reference (2026-12-18, GuitarSet `00_Rock2-85-F_comp_mix.wav`)
+
+- Codec encoder: 250 frames, all 8 levels identical.
+- Codec decoder: max error 1e-3 of the peak. The MLX layer decoder also drops the lookahead frame,
+  so both outputs have (T - 1) x 1920 samples with the same alignment.
+- Depthformer, teacher-forced on the reference's greedy tokens: the reference token is our
+  argmax at 90 of 96 positions, and second or third (0.01 to 0.2 logits behind) at the other 6,
+  which is bf16 against fp16 rounding. Free-running greedy output diverges after the first
+  near-tie flips, so the test compares ranks, not sequences.
+- magenta-rt 3.0.0 loads the layer encoder only from a separate `encoder.safetensors` the release
+  does not ship, and otherwise leaves it with random weights (its own encoding uses an exported
+  `.mlxfn`). `tools/make_reference.py` loads it from `params/soundstream/encoder` in the checkpoint.
+
+### Speed on the GTX 1070 (torch 2.14.1+cu126)
+
+| Version | ms per 40 ms frame | Note |
+|---|---|---|
+| eager PyTorch | 237 | 7700 kernel launches per frame; the CPU (Xeon E5-1620 v2) is the limit |
+| CUDA graph | 113 | one replay per frame |
+| + fused RMSNorm, per-frame RoPE angles, fixed depth-cache slots | 93 | 5700 kernels |
+| GPU busy time alone | 66 | close to fp16 weight bandwidth: the floor without smaller weights |
+
+- 93 ms per frame is 2.3x slower than real time: a 30 s take needs about 70 s. Peak GPU memory
+  4.4 GiB. Timings after the 93 ms row were taken while another job used the GPU and vary by
+  +-25 %.
+- gemv layout matters on the 1070: x @ W is fastest for wide matrices, F.linear on a transposed
+  copy for tall ones (8192 -> 3072: 0.61 vs 0.71 ms, 4096 -> 1024: 0.15 vs 0.24 ms, medians under
+  load). One fused [3072, 9216] q/k/v matrix was slower than three square ones, so q, k and v stay
+  separate.
+- Real time would need about 40 ms of GPU work per frame: weights in 8 bits (dp4a exists on sm_61)
+  or fewer active codebooks (the official runtime can skip the last depth levels).
 
 ## Why not the MLX build on this machine
 

@@ -18,7 +18,9 @@ MRT3_HOME=<dir> uv run mrt3-accompany in.wav --role drums --seconds 20
 ```
 
 Parity reference (Google's MLX code on the CPU, a separate venv with `magenta-rt` and `mlx`):
-`MAGENTA_HOME=<dir above magenta-rt-v3> <mlx-venv>/bin/python tools/make_reference.py in.wav tests/data/reference.npz`.
+`MAGENTA_HOME=<dir above magenta-rt-v3> <mlx-venv>/bin/python tools/make_reference.py in.wav tests/data/reference.npz`
+(8 frames; the full model load takes ~27 min on this CPU), then `... --codec-only` with the same
+arguments to add the 10 s encoder reference (a minute).
 
 ## Working rules
 
@@ -36,9 +38,13 @@ Parity reference (Google's MLX code on the CPU, a separate venv with `magenta-rt
 - `uv lock` online needs only index metadata; `uv sync --offline` then fails instead of
   re-downloading torch if a wheel is missing from the cache. `constraint-dependencies` in
   `pyproject.toml` pins every package to the cached versions.
-- jaxlib needs AVX2 (the Xeon E5-1620 v2 has none): `tools/make_reference.py` stubs `jax`.
+- jaxlib needs AVX2 (the Xeon E5-1620 v2 has none): `tools/make_reference.py` stubs `jax`, `flax`
+  and the jax_to_mlx converter, which the MLX loading path imports but barely uses.
+- `Depthformer.step` replays a CUDA graph. Inside a step: state changes in place only, no Python
+  branch on a GPU value, no 0-d tensor as an index (each forces a CPU sync and breaks capture).
+  Set `model.use_graph = False` to debug eagerly.
 - fp16 matmuls on Pascal are fast only if both operands are fp16; casting fp16 weights to fp32 per
   call is 6x slower (`docs/NOTES.md`).
 
-Last validated against the real files: 2026-12-17 (unit tests pass; parity tests not yet run,
-the checkpoint was still downloading).
+Last validated against the real files: 2026-12-18 (all 7 tests pass on the GTX 1070 with the
+checkpoint and reference).

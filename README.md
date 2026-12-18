@@ -8,9 +8,10 @@ Google ships MRT3 for MLX (Apple Silicon, and CUDA from compute capability 7.5),
 reference. This port runs the raw checkpoint on older NVIDIA cards. Its target is a GTX 1070
 (Pascal, 8 GB, sm_61), where the MLX CUDA backend has no kernels.
 
-**Status: work in progress.** The code is written but has not been checked against the real
-weights yet. Parity tests against Google's MLX implementation are in `tests/`. Speed and memory
-figures go here once they are measured.
+**Status: works offline, slower than real time.** Parity tests against Google's MLX implementation
+pass (codec identical, depthformer within bf16/fp16 rounding; details in `docs/NOTES.md`). On a
+GTX 1070 one 40 ms frame takes about 93 ms with 4.4 GiB of GPU memory, so a 30 s take needs about
+70 s. Live playing is not possible on this card.
 
 ## What is in the repository, and what is not
 

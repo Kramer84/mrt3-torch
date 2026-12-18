@@ -11,7 +11,7 @@
 | `tools/download.py` | fetch checkpoint and MusicCoCa files from Hugging Face | script |
 | `tools/make_reference.py` | golden outputs from Google's MLX code (separate venv, CPU) | script |
 | `tests/test_units.py` | STFT round trip, token layout (no weights needed) | pytest |
-| `tests/test_parity.py` | codec and greedy-token parity with the MLX reference; chunking | pytest (needs GPU + checkpoint) |
+| `tests/test_parity.py` | codec and teacher-forced token parity with the MLX reference; chunking | pytest (needs GPU + checkpoint) |
 | `docs/NOTES.md` | model semantics read from upstream, measurements | |
 | `requirements-cu126.txt` | the exact versions of the original build | |
 
@@ -23,7 +23,8 @@ the weights under `$MRT3_HOME`.
 - `depthformer.py`: each attention keeps a fixed-size key/value window (`KVCache`), oldest first,
   with empty slots masked. `Depthformer.reset()` starts a new stream. `step(tokens)` takes the 24
   already-offset input tokens of one frame and returns 12 vocabulary ids; the caller converts them
-  to codec codes.
+  to codec codes. On CUDA a step is one CUDA graph replay, captured at the first step and again when
+  temperature or top-k change; `model.logits` holds the last frame's 12 logit windows.
 - `codec.py`: processes whole sequences, not streaming steps. Step-mode delays in upstream change
   only streaming output, so they are absent here. `decode()` drops the lookahead frame.
 - `accompany.py`: phases run one after another (codec, depthformer, codec) so that only one model

@@ -30,35 +30,40 @@ def codec():
 
 
 def test_encoder_codes_match(ref, codec):
-  codes = codec.encode(torch.from_numpy(ref['wav']).cuda()).cpu().numpy()
-  t = len(ref['codes'])
+  codes = codec.encode(torch.from_numpy(ref['enc_wav']).cuda()).cpu().numpy()
+  want = ref['enc_codes']  # 10 s, encoder loaded from the checkpoint (make_reference.py --codec-only)
+  t = min(len(codes), len(want))
   # Coarse levels decide everything downstream; fine levels may flip on float noise.
-  assert (codes[:t, :4] == ref['codes'][:, :4]).mean() > 0.95
-  assert (codes[:t] == ref['codes']).mean() > 0.8
+  assert (codes[:t, :4] == want[:t, :4]).mean() > 0.95
+  assert (codes[:t] == want[:t]).mean() > 0.8
 
 
 def test_decoder_matches(ref, codec):
   out = codec.decode(torch.from_numpy(ref['codes']).cuda()).cpu().numpy()
-  want = ref['decoded'][C.FRAME_SAMPLES:C.FRAME_SAMPLES + len(out)]  # layer mode keeps the lookahead frame
-  n = min(len(out), len(want))
-  err = np.abs(out[:n] - want[:n]).max() / (np.abs(want[:n]).max() + 1e-9)
-  assert err < 1e-2
+  want = ref['decoded']  # the layer decoder also drops the lookahead frame: same length, same alignment
+  assert out.shape == want.shape
+  assert np.abs(out - want).max() / np.abs(want).max() < 1e-2  # measured 1e-3
 
 
-def test_greedy_tokens_match(ref):
+def test_reference_tokens_rank_top(ref):
+  """Teacher-forced on the reference tokens, our logits should pick the same token.
+
+  Free-running greedy output is not compared: the reference runs in bfloat16, so a near-tie
+  flips once and every later token differs.
+  """
   from mrt3_torch.checkpoint import Checkpoint
   from mrt3_torch.depthformer import Depthformer
   model = Depthformer(Checkpoint(device='cuda'))
   cfg = dict(zip(('musiccoca', 'audio', 'role'), ref['cfg'].tolist()))
-  got = []
-  for frame in ref['codes'][:len(ref['tokens'])]:
+  ranks = []
+  for frame, want in zip(ref['codes'], ref['tokens']):
+    idx = torch.tensor([int(w) - C.NUM_RESERVED_TOKENS - i * C.CODEBOOK_SIZE for i, w in enumerate(want)], device='cuda')
     toks = torch.tensor(C.input_tokens(ref['style'].tolist(), frame.tolist(), int(ref['role']), cfg), device='cuda')
-    got.append(model.step(toks, 1.0, 1).cpu().numpy())
-  got = np.array(got)
-  # fp16 weights vs fp32 reference: an argmax tie can flip and the paths then diverge,
-  # so compare the first frame fully and the rest loosely.
-  assert (got[0] == ref['tokens'][0]).all()
-  assert (got == ref['tokens']).mean() > 0.7
+    model.step(toks, 1.0, 1, forced=idx)
+    ranks += [int((lg > lg[i]).sum()) for lg, i in zip(model.logits, idx)]
+  ranks = np.array(ranks)
+  assert (ranks == 0).mean() > 0.85  # measured 90/96 on GuitarSet 00_Rock2-85-F
+  assert ranks.max() < 5
 
 
 def test_chunked_codec_matches_whole(codec):

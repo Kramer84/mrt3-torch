@@ -217,6 +217,6 @@ class Codec:
   @torch.inference_mode()
   def decode(self, codes):
     """codes [T, L] -> [(T - 1) * 1920, 2]; output frame i is aligned with code frame i."""
-    emb = self.codebooks[torch.arange(codes.shape[1], device=codes.device), codes].sum(-2)
+    emb = self.codebooks[torch.arange(codes.shape[1], device=codes.device), codes.long()].sum(-2)
     feats = self.decoder(emb)[LOOKAHEAD * TIME_STRIDE:]
     return istft(feats)
