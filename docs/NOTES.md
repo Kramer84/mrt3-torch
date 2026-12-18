@@ -126,6 +126,22 @@ Recommended settings: temperature 1.0, top-k 30, guidance musiccoca 1.4, audio 0
   copy for tall ones (8192 -> 3072: 0.61 vs 0.71 ms, 4096 -> 1024: 0.15 vs 0.24 ms, medians under
   load). One fused [3072, 9216] q/k/v matrix was slower than three square ones, so q, k and v stay
   separate.
+- Quality at lower precision (`tools/quant_eval.py`, 250 frames x 12 levels teacher-forced on fp16's
+  own sampled tokens, 2026-12-18):
+
+  | Weights | top-1 same as fp16 | KL from fp16 (mean, p99) | p(fp16's sampled token), median ratio |
+  |---|---|---|---|
+  | int8, one scale per output channel | 95.7 % | 0.0022, 0.005 nats | 0.997 |
+  | int8, groups of 64 | 96.8 % | 0.0009, 0.002 nats | 0.999 |
+  | int4, groups of 64 | 55.1 % | 0.30, 0.65 nats | 0.78 |
+  | int4, groups of 32 | 59.8 % | 0.23, 0.50 nats | 0.81 |
+
+  For scale, our fp16 against the bf16 reference agreed on 94 % (90/96). Sampling at temperature 1,
+  top-k 30 hides an 8-bit change of KL 0.002; 4 bits shifts the distributions noticeably.
+- Speed from 8 bits needs a kernel that reads int8 weights and dequantizes inside the matmul:
+  dequantizing to fp16 per call in PyTorch costs more than it saves (as fp16 -> fp32 does). Halving
+  the weight reads takes GPU time from 66 to about 35 ms, but launch overhead (~27 ms) stays, so
+  ~60 ms per frame, still slower than real time without more kernel fusion.
 - Real time would need about 40 ms of GPU work per frame: weights in 8 bits (dp4a exists on sm_61)
   or fewer active codebooks (the official runtime can skip the last depth levels).
 

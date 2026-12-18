@@ -11,6 +11,7 @@
 | `tools/download.py` | fetch checkpoint and MusicCoCa files from Hugging Face | script |
 | `tools/make_reference.py` | golden outputs from Google's MLX code (separate venv, CPU) | script |
 | `tests/test_units.py` | STFT round trip, token layout (no weights needed) | pytest |
+| `tools/quant_eval.py` | quality cost of int8/int4 weights (fake quantization vs fp16 logits) | script (GPU + checkpoint + reference) |
 | `tests/test_parity.py` | codec and teacher-forced token parity with the MLX reference; chunking | pytest (needs GPU + checkpoint) |
 | `docs/NOTES.md` | model semantics read from upstream, measurements | |
 | `requirements-cu126.txt` | the exact versions of the original build | |
