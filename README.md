@@ -10,8 +10,8 @@ reference. This port runs the raw checkpoint on older NVIDIA cards. Its target i
 
 **Status: works offline, slower than real time.** Parity tests against Google's MLX implementation
 pass (codec identical, depthformer within bf16/fp16 rounding; details in `docs/NOTES.md`). On a
-GTX 1070 one 40 ms frame takes about 93 ms with 4.4 GiB of GPU memory, so a 30 s take needs about
-70 s. Live playing is not possible on this card.
+GTX 1070 one 40 ms frame takes about 93 ms with 4.4 GiB of GPU memory (fp16), or about 60 ms with
+2.4 GiB using 8-bit weights, so a 30 s take needs 45-70 s. Live playing is not possible on this card.
 
 ## What is in the repository, and what is not
 
@@ -39,7 +39,12 @@ CPython 3.12, torch 2.14.1+cu126).
 export MRT3_HOME=/data/magenta-rt-v3
 uv run mrt3-accompany guitar.wav --role drums --style-text "funk drums" --out out/
 uv run mrt3-accompany guitar.wav --role bass --style-audio reference_song.wav
+uv run mrt3-accompany guitar.wav --role drums --weights int8   # ~1.6x faster, half the GPU memory
 ```
+
+`--weights int8` stores the transformer's weight matrices in 8 bits and runs them through a small
+CUDA kernel compiled at first use (no compiler needed). 97 % of its token choices equal fp16's;
+details in `docs/NOTES.md`.
 
 The tool writes the generated part, a mix with the input, and the generated codes. It works
 offline on whole files: encode, then one 40 ms frame at a time through the depthformer, then

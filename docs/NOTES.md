@@ -138,12 +138,23 @@ Recommended settings: temperature 1.0, top-k 30, guidance musiccoca 1.4, audio 0
 
   For scale, our fp16 against the bf16 reference agreed on 94 % (90/96). Sampling at temperature 1,
   top-k 30 hides an 8-bit change of KL 0.002; 4 bits shifts the distributions noticeably.
-- Speed from 8 bits needs a kernel that reads int8 weights and dequantizes inside the matmul:
-  dequantizing to fp16 per call in PyTorch costs more than it saves (as fp16 -> fp32 does). Halving
-  the weight reads takes GPU time from 66 to about 35 ms, but launch overhead (~27 ms) stays, so
-  ~60 ms per frame, still slower than real time without more kernel fusion.
-- Real time would need about 40 ms of GPU work per frame: weights in 8 bits (dp4a exists on sm_61)
-  or fewer active codebooks (the official runtime can skip the last depth levels).
+### int8 weights (`int8.py`, `--weights int8`)
+
+- Each weight row is int8 with one fp32 scale per 64 inputs (1.06 bytes per weight). The kernel
+  is compiled at first use with NVRTC through `torch.cuda._compile_kernel` (bundled with PyTorch;
+  no nvcc). One warp per output row; each lane reads 16 weights per load, dequantizes in
+  registers, and the kernel fuses what the fp16 path does in 3-4 kernels: fp32 input, bias,
+  fp32 output.
+- Single matrices inside a CUDA graph, with another job using the GPU at 91-100 %: 1.3x to 2.3x
+  faster than the fp16 path (3072 x 3072: 171 vs 261 us; 8192 x 3072: 420 vs 623 us; one 1024-row
+  logits window: 34 vs 80 us). The kernel reached 50-70 GB/s there; its uncontended speed is
+  not measured.
+- Whole model, same GPU sharing, 250 frames: fp16 102.6 ms per frame, int8 61-65 ms; weights
+  4.33 vs 2.40 GiB; load 9.7 vs 4.9 s. Teacher-forced on fp16's tokens, the int8 model picks the
+  same argmax at 96.9 % of positions, KL 0.0009 nats, the same as the fake-quantization estimate.
+- fp16 stays the default until someone has compared the two by ear.
+- Real time would need about 40 ms per frame: less launch overhead (more fusion), or fewer active
+  codebooks (the official runtime can skip the last depth levels).
 
 ## Why not the MLX build on this machine
 

@@ -103,6 +103,8 @@ def main():
   p.add_argument('--cfg-role', type=float, default=C.DEFAULT_CFG['role'])
   p.add_argument('--temperature', type=float, default=1.0)
   p.add_argument('--top-k', type=int, default=30)
+  p.add_argument('--weights', choices=('fp16', 'int8'), default='fp16',
+                 help='int8: about 1.5x faster, 2.3 GiB instead of 4.3; 97 %% of choices equal fp16 (docs/NOTES.md)')
   p.add_argument('--seed', type=int, default=0)
   p.add_argument('--seconds', type=float, help='only the first N seconds')
   p.add_argument('--checkpoint', type=Path)
@@ -125,7 +127,7 @@ def main():
 
   from .depthformer import Depthformer
   t0 = time.time()
-  model = Depthformer(Checkpoint(a.checkpoint, dev))
+  model = Depthformer(Checkpoint(a.checkpoint, dev), int8=a.weights == 'int8')
   print(f'depthformer loaded in {time.time() - t0:.1f} s, '
         f'{torch.cuda.memory_allocated() / 2**30:.2f} GiB on the GPU', flush=True)
   torch.cuda.reset_peak_memory_stats()

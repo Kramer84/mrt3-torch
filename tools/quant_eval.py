@@ -40,10 +40,8 @@ def weights():
   """(tensor, input axis) for every matrix in the model."""
   out = []
   for o in gc.get_objects():
-    if isinstance(o, D.Dense):
+    if isinstance(o, D.Dense):  # attention output projections are Dense too
       out.append((o, 'w', 1 if o.tall else 0))
-    elif isinstance(o, D.Attention):
-      out.append((o, 'o', 0))
   return out
 
 def fake_quant(w, axis, bits, group):

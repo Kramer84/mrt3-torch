@@ -45,7 +45,8 @@ def test_decoder_matches(ref, codec):
   assert np.abs(out - want).max() / np.abs(want).max() < 1e-2  # measured 1e-3
 
 
-def test_reference_tokens_rank_top(ref):
+@pytest.mark.parametrize('int8', [False, True], ids=['fp16', 'int8'])
+def test_reference_tokens_rank_top(ref, int8):
   """Teacher-forced on the reference tokens, our logits should pick the same token.
 
   Free-running greedy output is not compared: the reference runs in bfloat16, so a near-tie
@@ -53,7 +54,7 @@ def test_reference_tokens_rank_top(ref):
   """
   from mrt3_torch.checkpoint import Checkpoint
   from mrt3_torch.depthformer import Depthformer
-  model = Depthformer(Checkpoint(device='cuda'))
+  model = Depthformer(Checkpoint(device='cuda'), int8=int8)
   cfg = dict(zip(('musiccoca', 'audio', 'role'), ref['cfg'].tolist()))
   ranks = []
   for frame, want in zip(ref['codes'], ref['tokens']):

@@ -18,6 +18,7 @@ import math
 import torch
 import torch.nn.functional as F
 
+from .int8 import Q8Linear
 from .config import (CODEBOOK_SIZE, DAD_ALPHA, DAD_RATE, MULAN_VOCAB, NUM_CODEBOOKS,
                      NUM_RESERVED_TOKENS, REGULAR_CHANNEL_SIZES, WINDOW)
 
@@ -25,17 +26,33 @@ P = 'params/depthformer/'
 
 
 class Dense:
-  def __init__(self, ck, prefix, bias=True, shape=None):
-    w = ck.get(prefix + '/kernel')
+  """y = x @ w + b for one vector, w in fp16 (cuBLAS) or int8 (`int8.py`)."""
+
+  def __init__(self, ck, prefix, bias=True, shape=None, int8=False, w=None):
+    if w is None:
+      w = ck.get(prefix + '/kernel')
     if shape is not None:
       w = w.reshape(shape)
+    b = ck.get(prefix + '/bias').to(ck.device) if bias else None
+    self.q8 = Q8Linear(w.to(ck.device), b) if int8 else None
+    if int8:
+      return
     # cuBLAS gemv on the 1070: x @ W is fastest for wide matrices, F.linear on W^T for tall ones
     # (FFN output 8192 -> 3072: 0.42 vs 0.70 ms).
     self.tall = w.shape[0] > w.shape[1]
     self.w = (w.T.contiguous() if self.tall else w).to(ck.device, ck.dtype)
-    self.b = ck.get(prefix + '/bias').to(ck.device) if bias else None
+    self.b = b
+
+  def window(self, x, lo, hi):
+    """Output columns lo..hi only (one codebook's logits)."""
+    if self.q8 is not None:
+      return self.q8(x, lo, hi)
+    assert not self.tall
+    return (x.to(self.w.dtype) @ self.w[:, lo:hi]).float() + self.b[lo:hi]
 
   def __call__(self, x):
+    if self.q8 is not None:
+      return self.q8(x)
     x = x.to(self.w.dtype)
     y = (F.linear(x, self.w) if self.tall else x @ self.w).float()
     return y if self.b is None else y + self.b
@@ -93,14 +110,15 @@ class KVCache:
 
 
 class Attention:
-  def __init__(self, ck, prefix, dim, heads, sink, rope, dad_keep=None):
+  def __init__(self, ck, prefix, dim, heads, sink, rope, dad_keep=None, int8=False):
     hd = 128
     shp = (dim, heads * hd)
     # Separate q, k, v: one fused [dim, 3 * dim] gemv is slower on the 1070 than three square ones.
-    self.q = Dense(ck, prefix + '/attention/query_projection', bias=False, shape=shp)
-    self.k = Dense(ck, prefix + '/attention/key_projection', bias=False, shape=shp)
-    self.v = Dense(ck, prefix + '/attention/value_projection', bias=False, shape=shp)
-    self.o = ck.get(prefix + '/output_projection/kernel').reshape(shp).T.contiguous().to(ck.device, ck.dtype)
+    self.q = Dense(ck, prefix + '/attention/query_projection', bias=False, shape=shp, int8=int8)
+    self.k = Dense(ck, prefix + '/attention/key_projection', bias=False, shape=shp, int8=int8)
+    self.v = Dense(ck, prefix + '/attention/value_projection', bias=False, shape=shp, int8=int8)
+    self.o = Dense(ck, None, bias=False, int8=int8,
+                   w=ck.get(prefix + '/output_projection/kernel').reshape(shp).T.contiguous())
     self.sink = ck.get(prefix + '/attention/sink_scalars').to(ck.device) if sink else None
     self.heads, self.hd, self.rope, self.dad_keep = heads, hd, rope, dad_keep
 
@@ -124,13 +142,13 @@ class Attention:
     if self.sink is not None:
       p = p[:, 1:]
     out = torch.einsum('hk,hkd->hd', p, cache.v).reshape(-1)
-    return (out.to(self.o.dtype) @ self.o).float()
+    return self.o(out)
 
 
 class FFN:
-  def __init__(self, ck, prefix):
-    self.l1 = Dense(ck, prefix + '/ffn_layer1')
-    self.l2 = Dense(ck, prefix + '/ffn_layer2')
+  def __init__(self, ck, prefix, int8=False):
+    self.l1 = Dense(ck, prefix + '/ffn_layer1', int8=int8)
+    self.l2 = Dense(ck, prefix + '/ffn_layer2', int8=int8)
 
   def __call__(self, x):
     return self.l2(F.gelu(self.l1(x), approximate='tanh'))
@@ -154,14 +172,15 @@ def dad_keep(alpha, device):
 
 
 class Depthformer:
-  def __init__(self, ck, dad_alpha=DAD_ALPHA):
+  def __init__(self, ck, dad_alpha=DAD_ALPHA, int8=False):
+    """int8: weight matrices in 8 bits (int8.py), about 1.5x faster; embedding tables stay fp16."""
     dev = ck.device
     self.dev = dev
     self.rope = rope = Rope(128, dev)
     self.depth_cs = [rope.angles(torch.tensor(float(i), device=dev)) for i in range(NUM_CODEBOOKS)]
     enc = P + 'encoder/body/'
     self.mulan = ck.get(enc + 'layers_1/branched_mulan_embedder/mulan_embedder/mulan_dequantizer/embedding').to(dev, ck.dtype)
-    self.mulan_adapter = Dense(ck, enc + 'layers_1/branched_mulan_embedder/mulan_embedder/depth_input_adapter', bias=False)
+    self.mulan_adapter = Dense(ck, enc + 'layers_1/branched_mulan_embedder/mulan_embedder/depth_input_adapter', bias=False, int8=int8)
     self.regular = ck.get(enc + 'layers_1/branched_regular_embedder/regular_embedder/embedding').to(dev, ck.dtype)
     self.reg_offsets = torch.tensor([0] + REGULAR_CHANNEL_SIZES[:-1], device=dev).cumsum(0)
     self.mulan_offsets = torch.arange(NUM_CODEBOOKS, device=dev) * MULAN_VOCAB
@@ -169,8 +188,8 @@ class Depthformer:
     for i in range(10):
       p = f'{enc}transformer/x_layers_{i}/'
       self.enc_layers.append((Block(ck, p + 'self_attention'),
-                              Attention(ck, p + 'self_attention', 3072, 24, True, rope),
-                              Block(ck, p + 'ffn'), FFN(ck, p + 'ffn')))
+                              Attention(ck, p + 'self_attention', 3072, 24, True, rope, int8=int8),
+                              Block(ck, p + 'ffn'), FFN(ck, p + 'ffn', int8)))
     self.enc_ln = (ck.get(enc + 'encoder_ln/scale').to(dev), ck.get(enc + 'encoder_ln/bias').to(dev))
 
     dec = P + 'decoder/'
@@ -180,20 +199,20 @@ class Depthformer:
     for i in range(10):
       p = f'{dec}temporal_body/transformer/x_layers_{i}/'
       self.tmp_layers.append((Block(ck, p + 'self_attention'),
-                              Attention(ck, p + 'self_attention', 3072, 24, True, rope, keep),
+                              Attention(ck, p + 'self_attention', 3072, 24, True, rope, keep, int8),
                               Block(ck, p + 'cross_attention'),
-                              Attention(ck, p + 'cross_attention', 3072, 24, True, rope),
-                              Block(ck, p + 'ffn'), FFN(ck, p + 'ffn')))
+                              Attention(ck, p + 'cross_attention', 3072, 24, True, rope, int8=int8),
+                              Block(ck, p + 'ffn'), FFN(ck, p + 'ffn', int8)))
     dp = dec + 'depth_body/'
-    self.depth_adapter = Dense(ck, dp + 'depth_input_adapter', bias=False)
+    self.depth_adapter = Dense(ck, dp + 'depth_input_adapter', bias=False, int8=int8)
     self.depth_layers = []
     for i in range(6):
       p = f'{dp}transformer/x_layers_{i}/'
       self.depth_layers.append((Block(ck, p + 'self_attention'),
-                                Attention(ck, p + 'self_attention', 1024, 8, False, rope),
-                                Block(ck, p + 'ffn'), FFN(ck, p + 'ffn')))
+                                Attention(ck, p + 'self_attention', 1024, 8, False, rope, int8=int8),
+                                Block(ck, p + 'ffn'), FFN(ck, p + 'ffn', int8)))
     self.final_ln = (ck.get(dp + 'final_ln/scale').to(dev), ck.get(dp + 'final_ln/bias').to(dev))
-    self.to_logits = Dense(ck, dp + 'to_logits')
+    self.to_logits = Dense(ck, dp + 'to_logits', int8=int8)
 
     new = lambda: KVCache(24, WINDOW + 1, 128, dev)
     self.enc_cache = [new() for _ in self.enc_layers]
@@ -253,8 +272,7 @@ class Depthformer:
         x = b2(x, ffn)
       lo = NUM_RESERVED_TOKENS + level * CODEBOOK_SIZE
       x = layer_norm(x, *self.final_ln)
-      w, b = self.to_logits.w[:, lo:lo + CODEBOOK_SIZE], self.to_logits.b[lo:lo + CODEBOOK_SIZE]
-      logits = (x.to(w.dtype) @ w).float() + b
+      logits = self.to_logits.window(x, lo, lo + CODEBOOK_SIZE)
       logits = torch.tanh(logits / 30.0) * 30.0
       self.logits.append(logits)
       idx = torch.where(forced[level] >= 0, forced[level], sample(logits, temperature, top_k, noise[level]))

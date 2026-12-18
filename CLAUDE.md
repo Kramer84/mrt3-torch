@@ -43,8 +43,11 @@ arguments to add the 10 s encoder reference (a minute).
 - `Depthformer.step` replays a CUDA graph. Inside a step: state changes in place only, no Python
   branch on a GPU value, no 0-d tensor as an index (each forces a CPU sync and breaks capture).
   Set `model.use_graph = False` to debug eagerly.
+- `int8.py` uses `torch.cuda._compile_kernel`, a private PyTorch API (present in 2.14). Its
+  launcher passes Python floats as C doubles, so the kernel takes only pointers and ints. Eager
+  launches cost ~100 us of Python each; inside the CUDA graph they cost nothing.
 - fp16 matmuls on Pascal are fast only if both operands are fp16; casting fp16 weights to fp32 per
   call is 6x slower (`docs/NOTES.md`).
 
-Last validated against the real files: 2026-12-18 (all 7 tests pass on the GTX 1070 with the
+Last validated against the real files: 2026-12-18 (all 13 tests pass on the GTX 1070 with the
 checkpoint and reference).

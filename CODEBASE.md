@@ -5,6 +5,7 @@
 | `mrt3_torch/config.py` | token layout, guidance-token bins, constants | `input_tokens()` |
 | `mrt3_torch/checkpoint.py` | lazy safetensors reader; `MRT3_HOME` lookup | `Checkpoint` |
 | `mrt3_torch/depthformer.py` | 2.3B encoder / temporal / depth transformer, step mode, batch 1 | `Depthformer.step()` |
+| `mrt3_torch/int8.py` | int8 weights (scale per 64 inputs) and the NVRTC gemv kernel | `Q8Linear` (`Depthformer(..., int8=True)`) |
 | `mrt3_torch/codec.py` | SpectroStream STFT, encoder, RVQ, decoder, inverse STFT (whole sequences) | `Codec.encode()`, `Codec.decode()` |
 | `mrt3_torch/style.py` | MusicCoCa text/audio -> 12 style tokens (LiteRT, CPU) | `MusicCoCa` |
 | `mrt3_torch/accompany.py` | CLI: WAV -> part + mix; chunked codec helpers | `main()` (`mrt3-accompany`) |
@@ -12,6 +13,7 @@
 | `tools/make_reference.py` | golden outputs from Google's MLX code (separate venv, CPU) | script |
 | `tests/test_units.py` | STFT round trip, token layout (no weights needed) | pytest |
 | `tools/quant_eval.py` | quality cost of int8/int4 weights (fake quantization vs fp16 logits) | script (GPU + checkpoint + reference) |
+| `tests/test_int8.py` | int8 kernel vs float64 matmul on the dequantized weights | pytest (needs GPU) |
 | `tests/test_parity.py` | codec and teacher-forced token parity with the MLX reference; chunking | pytest (needs GPU + checkpoint) |
 | `docs/NOTES.md` | model semantics read from upstream, measurements | |
 | `requirements-cu126.txt` | the exact versions of the original build | |
