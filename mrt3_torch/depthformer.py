@@ -110,8 +110,8 @@ class KVCache:
 
 
 class Attention:
-  def __init__(self, ck, prefix, dim, heads, sink, rope, dad_keep=None, int8=False):
-    hd = 128
+  def __init__(self, ck, prefix, sink, rope, dad_keep=None, int8=False):
+    dim, heads, hd = ck.get(prefix + '/attention/query_projection/kernel').shape
     shp = (dim, heads * hd)
     # Separate q, k, v: one fused [dim, 3 * dim] gemv is slower on the 1070 than three square ones.
     self.q = Dense(ck, prefix + '/attention/query_projection', bias=False, shape=shp, int8=int8)
@@ -171,7 +171,15 @@ def dad_keep(alpha, device):
   return 1.0 - torch.clamp(DAD_RATE - alpha ** d, min=0.0)
 
 
+def layer_count(ck, prefix):
+  """How many transformer layers `<prefix>x_layers_<i>/` the checkpoint holds."""
+  n = len(prefix + 'x_layers_')
+  return 1 + max(int(k[n:].split('/')[0]) for k in ck.keys() if k.startswith(prefix + 'x_layers_'))
+
+
 class Depthformer:
+  """Layer counts and widths come from the checkpoint, so a small random one can test the code."""
+
   def __init__(self, ck, dad_alpha=DAD_ALPHA, int8=False):
     """int8: weight matrices in 8 bits (int8.py), about 1.5x faster; embedding tables stay fp16."""
     dev = ck.device
@@ -185,40 +193,41 @@ class Depthformer:
     self.reg_offsets = torch.tensor([0] + REGULAR_CHANNEL_SIZES[:-1], device=dev).cumsum(0)
     self.mulan_offsets = torch.arange(NUM_CODEBOOKS, device=dev) * MULAN_VOCAB
     self.enc_layers = []
-    for i in range(10):
+    for i in range(layer_count(ck, enc + 'transformer/')):
       p = f'{enc}transformer/x_layers_{i}/'
       self.enc_layers.append((Block(ck, p + 'self_attention'),
-                              Attention(ck, p + 'self_attention', 3072, 24, True, rope, int8=int8),
+                              Attention(ck, p + 'self_attention', True, rope, int8=int8),
                               Block(ck, p + 'ffn'), FFN(ck, p + 'ffn', int8)))
     self.enc_ln = (ck.get(enc + 'encoder_ln/scale').to(dev), ck.get(enc + 'encoder_ln/bias').to(dev))
 
     dec = P + 'decoder/'
     self.dec_emb = ck.get(dec + 'decoder_embedding/embedding/embedding').to(dev, ck.dtype)
+    self.emb_scale = math.sqrt(self.dec_emb.shape[1])
     keep = dad_keep(dad_alpha, dev)
     self.tmp_layers = []
-    for i in range(10):
+    for i in range(layer_count(ck, dec + 'temporal_body/transformer/')):
       p = f'{dec}temporal_body/transformer/x_layers_{i}/'
       self.tmp_layers.append((Block(ck, p + 'self_attention'),
-                              Attention(ck, p + 'self_attention', 3072, 24, True, rope, keep, int8),
+                              Attention(ck, p + 'self_attention', True, rope, keep, int8),
                               Block(ck, p + 'cross_attention'),
-                              Attention(ck, p + 'cross_attention', 3072, 24, True, rope, int8=int8),
+                              Attention(ck, p + 'cross_attention', True, rope, int8=int8),
                               Block(ck, p + 'ffn'), FFN(ck, p + 'ffn', int8)))
     dp = dec + 'depth_body/'
     self.depth_adapter = Dense(ck, dp + 'depth_input_adapter', bias=False, int8=int8)
     self.depth_layers = []
-    for i in range(6):
+    for i in range(layer_count(ck, dp + 'transformer/')):
       p = f'{dp}transformer/x_layers_{i}/'
       self.depth_layers.append((Block(ck, p + 'self_attention'),
-                                Attention(ck, p + 'self_attention', 1024, 8, False, rope, int8=int8),
+                                Attention(ck, p + 'self_attention', False, rope, int8=int8),
                                 Block(ck, p + 'ffn'), FFN(ck, p + 'ffn', int8)))
     self.final_ln = (ck.get(dp + 'final_ln/scale').to(dev), ck.get(dp + 'final_ln/bias').to(dev))
     self.to_logits = Dense(ck, dp + 'to_logits', int8=int8)
 
-    new = lambda: KVCache(24, WINDOW + 1, 128, dev)
-    self.enc_cache = [new() for _ in self.enc_layers]
-    self.self_cache = [new() for _ in self.tmp_layers]
-    self.cross_cache = [new() for _ in self.tmp_layers]
-    self.depth_cache = [KVCache(8, NUM_CODEBOOKS, 128, dev) for _ in self.depth_layers]
+    new = lambda att, size=WINDOW + 1: KVCache(att.heads, size, att.hd, dev)
+    self.enc_cache = [new(layer[1]) for layer in self.enc_layers]
+    self.self_cache = [new(layer[1]) for layer in self.tmp_layers]
+    self.cross_cache = [new(layer[3]) for layer in self.tmp_layers]
+    self.depth_cache = [new(layer[1], NUM_CODEBOOKS) for layer in self.depth_layers]
     self.prev = torch.zeros(NUM_CODEBOOKS, dtype=torch.long, device=dev)  # SOS id 0
     self.pos = torch.zeros((), device=dev)  # frame index, for RoPE
     self.use_graph = torch.device(dev).type == 'cuda'
@@ -251,7 +260,7 @@ class Depthformer:
     return layer_norm(x, *self.enc_ln)
 
   def temporal(self, enc_out):
-    x = (self.dec_emb[self.prev].float() * math.sqrt(3072)).mean(0)
+    x = (self.dec_emb[self.prev].float() * self.emb_scale).mean(0)
     for (b1, sa_att, b2, ca_att, b3, ffn), sc, cc in zip(self.tmp_layers, self.self_cache, self.cross_cache):
       x = b1(x, lambda h, att=sa_att, cache=sc: att.self_attend(h, cache, self.cs))
       ca_att.push_kv(cc, enc_out, self.cs)
@@ -278,7 +287,7 @@ class Depthformer:
       idx = torch.where(forced[level] >= 0, forced[level], sample(logits, temperature, top_k, noise[level]))
       tok = lo + idx
       out.append(tok)
-      h = self.dec_emb.index_select(0, tok.view(1))[0].float() * math.sqrt(3072)  # a 0-d index would sync
+      h = self.dec_emb.index_select(0, tok.view(1))[0].float() * self.emb_scale  # a 0-d index would sync
     return torch.stack(out)
 
   def _step(self, tokens, temperature, top_k, noise, forced):
