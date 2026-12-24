@@ -22,6 +22,9 @@ Parity reference (Google's MLX code on the CPU, a separate venv with `magenta-rt
 (8 frames; the full model load takes ~27 min on this CPU), then `... --codec-only` with the same
 arguments to add the 10 s encoder reference (a minute).
 
+Tiny reference for the CPU tests (rerun after changing `tests/tiny.py`; seconds, needs AVX2):
+`<mlx-venv>/bin/python tools/make_tiny_reference.py`.
+
 ## Working rules
 
 - Facts vs hypotheses: a number in the docs says where it was measured (machine, torch version,
@@ -50,4 +53,5 @@ arguments to add the 10 s encoder reference (a minute).
   call is 6x slower (`docs/NOTES.md`).
 
 Last validated against the real files: 2026-12-18 (all 13 tests pass on the GTX 1070 with the
-checkpoint and reference).
+checkpoint and reference). The CPU tests added on 2026-12-24 passed without them; the GPU tests have
+not been rerun since.
