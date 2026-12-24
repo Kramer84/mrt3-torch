@@ -2,7 +2,8 @@
 
 Follows magenta_rt/musiccoca.py (Apache-2.0): audio is mono-averaged, resampled to 16 kHz, cut
 into 10 s clips (the last one zero padded), embedded, averaged, L2-normalised and quantized to
-12 RVQ tokens.
+12 RVQ tokens. Text embeddings go through the release's mapper into the audio embedding space, as
+upstream's generate command does for its prompts (`use_mapper=True`).
 """
 from pathlib import Path
 
@@ -52,7 +53,8 @@ class MusicCoCa:
       embs.append(_run(enc, _run(prep, clip)))
     return _l2(np.mean(embs, 0))
 
-  def embed_text(self, text):
+  def embed_text(self, text, seed=0):
+    """Text -> 768-d embedding in the audio space; seed: the mapper's noise input (upstream default 0)."""
     import sentencepiece
     sp = sentencepiece.SentencePieceProcessor(model_file=str(self.dir / 'spm.model'))
     ids = [1] + sp.EncodeAsIds(text.lower())[:127]
@@ -64,7 +66,9 @@ class MusicCoCa:
     interp.set_tensor(inputs[np.int32]['index'], np.array(ids, np.int32).reshape(inputs[np.int32]['shape']))
     interp.set_tensor(inputs[np.float32]['index'], pad.reshape(inputs[np.float32]['shape']))
     interp.invoke()
-    return _l2(interp.get_tensor(interp.get_output_details()[0]['index']).reshape(-1).astype(np.float32))
+    emb = interp.get_tensor(interp.get_output_details()[0]['index']).reshape(-1).astype(np.float32)
+    noise = np.random.RandomState(seed).randn(*emb.shape)
+    return _l2(_run(_interp(self.dir / 'mapper.tflite'), emb, noise))  # takes the unnormalised embedding
 
   def tokenize(self, emb):
     """768-d embedding -> 12 tokens."""
