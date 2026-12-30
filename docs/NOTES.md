@@ -86,6 +86,8 @@ Recommended settings: temperature 1.0, top-k 30, guidance musiccoca 1.4, audio 0
   aligned to code frame i.
 - `delay_layer_output=False` delays only change step mode, so whole-file ("layer") processing
   skips them.
+- `accompany.py` pads the input to whole frames plus one, so that the lookahead frame is padding and
+  the part, cut to the input's length, covers all of it. Upstream drops the last partial frame.
 - The official runtime scales decoder output by 0.5 before converting to int16. `accompany.py`
   applies the same gain.
 
@@ -109,6 +111,19 @@ Recommended settings: temperature 1.0, top-k 30, guidance musiccoca 1.4, audio 0
 - magenta-rt 3.0.0 loads the layer encoder only from a separate `encoder.safetensors` the release
   does not ship, and otherwise leaves it with random weights (its own encoding uses an exported
   `.mlxfn`). `tools/make_reference.py` loads it from `params/soundstream/encoder` in the checkpoint.
+
+- Long streams, on a tiny random model (2 + 2 + 2 layers, float32, CPU; 2026-12-24, magenta-rt 3.0.0,
+  sequence-layers 0.3, mlx 0.32.1, torch 2.14.1): teacher-forced on the reference's greedy tokens for
+  160 frames, the reference token is our argmax at all 1920 positions. This covers what the 8-frame
+  comparison cannot: windows that evict keys (from frame 51), and positions up to 159
+  (`tests/test_long_stream.py`, `tools/make_tiny_reference.py`).
+
+### Text style prompts
+
+- MusicCoCa's text encoder output goes through `mapper.tflite` (with a noise input, seed 0) into the
+  audio embedding space before quantization. Upstream's `generate` command and its MRT3 example pass
+  `use_mapper=True`. Before 2026-12-24 this port skipped the mapper, so `--style-text` gave other style
+  tokens than upstream; `--style-audio` was not affected.
 
 ### Speed on the GTX 1070 (torch 2.14.1+cu126)
 

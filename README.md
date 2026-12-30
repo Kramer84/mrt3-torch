@@ -40,13 +40,19 @@ export MRT3_HOME=/data/magenta-rt-v3
 uv run mrt3-accompany guitar.wav --role drums --style-text "funk drums" --out out/
 uv run mrt3-accompany guitar.wav --role bass --style-audio reference_song.wav
 uv run mrt3-accompany guitar.wav --role drums --weights int8   # ~1.6x faster, half the GPU memory
+uv run mrt3-accompany guitar.wav --role drums --role bass --takes 3   # six parts, one model load
 ```
+
+Parts and mixes are exactly as long as the input, so they line up at zero in a DAW. Files are named
+`<input>_<role>.wav`, with `_seed<N>` added for every seed other than 0: takes 2 and 3 above are
+`guitar_drums_seed1.wav` and `guitar_drums_seed2.wav`. Each part is generated from the input alone;
+the bass does not hear the generated drums. Use `--role bass+drums` for one part with both.
 
 `--weights int8` stores the transformer's weight matrices in 8 bits and runs them through a small
 CUDA kernel compiled at first use (no compiler needed). 97 % of its token choices equal fp16's;
 details in `docs/NOTES.md`.
 
-The tool writes the generated part, a mix with the input, and the generated codes. It works
+For each part the tool also writes a mix with the input and the generated codes. It works
 offline on whole files: encode, then one 40 ms frame at a time through the depthformer, then
 decode. Only one model is on the GPU at a time.
 
